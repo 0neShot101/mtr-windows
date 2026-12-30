@@ -1,0 +1,104 @@
+name: Release
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  version:
+    name: Read the version
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      released: ${{ steps.version.outputs.released }}
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Compare the version with the existing tags
+        id: version
+        shell: bash
+        run: |
+          version=$(
+            cargo metadata --no-deps --locked --format-version 1 |
+              jq --exit-status --raw-output '.packages[] | select(.name == "mtr-windows") | .version'
+          )
+
+          # With --exit-code, git returns 2 when the tag does not exist.
+          status=0
+          git ls-remote --exit-code origin "refs/tags/v$version" || status=$?
+
+          case "$status" in
+            0)
+              released=true
+              echo "::notice::Version $version is already released. Nothing to do."
+              ;;
+            2)
+              released=false
+              echo "Version $version is not released yet."
+              ;;
+            *)
+              echo "::error::Reading the tags failed with exit code $status."
+              exit "$status"
+              ;;
+          esac
+
+          {
+            echo "version=$version"
+            echo "released=$released"
+          } >> "$GITHUB_OUTPUT"
+
+  release:
+    name: Build and publish
+    needs: version
+    if: needs.version.outputs.released == 'false'
+    runs-on: windows-latest
+
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Run clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Build the package
+        run: ./scripts/build.ps1 -Package
+
+      - name: Create the GitHub release
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          $zip = "dist/mtr-windows-$env:VERSION-x64.zip"
+
+          gh release create "v$env:VERSION" $zip "$zip.sha256" `
+            --target $env:GITHUB_SHA `
+            --title "v$env:VERSION" `
+            --generate-notes
